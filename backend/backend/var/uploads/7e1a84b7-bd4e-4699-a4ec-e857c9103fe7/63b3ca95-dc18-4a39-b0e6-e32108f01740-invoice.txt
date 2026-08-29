@@ -1,4 +1,0 @@
-Invoice Number: INV-UPLOAD
-Seller: Test Seller
-Buyer: Test Buyer
-Total Amount: INR 100

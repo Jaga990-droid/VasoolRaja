@@ -20,7 +20,7 @@ print(f'✓ Seeded {len(cases)} cases')
 
 # Test 2: Run investigation (workflow visualization data)
 print('\n[TEST 2] Run Investigation (Workflow Progress)')
-resp = requests.post(f'{BASE_URL}/cases/case_001/investigate')
+resp = requests.post(f'{BASE_URL}/cases/REC-2001/investigate')
 if resp.status_code == 200:
     data = resp.json()
     events = data.get('events', [])
@@ -40,7 +40,7 @@ if resp.status_code == 404:
 
 # Test 4: Chat endpoint with AI
 print('\n[TEST 4] AI-Powered Chat (After Investigation)')
-resp = requests.post(f'{BASE_URL}/cases/case_001/supervisor/chat',
+resp = requests.post(f'{BASE_URL}/cases/REC-2001/supervisor/chat',
                      json={'message': 'What is the status of this case?'})
 print(f'Status: {resp.status_code}')
 if resp.status_code == 200:

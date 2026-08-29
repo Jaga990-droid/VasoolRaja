@@ -17,7 +17,7 @@ BASE_URL = 'http://localhost:8000/api/v1'
 print("Seeding demo cases...")
 requests.post(f'{BASE_URL}/demo/seed')
 print("Running investigation...")
-requests.post(f'{BASE_URL}/cases/case_001/investigate')
+requests.post(f'{BASE_URL}/cases/REC-2001/investigate')
 
 # Now test chat with error handling
 supervisor = SupervisorAgent()
@@ -26,7 +26,7 @@ print("\n" + "="*60)
 print("Testing _ai_answer method...")
 print("="*60)
 try:
-    answer, tools, evidence_ids = supervisor._ai_answer('case_001', 'What is the status?')
+    answer, tools, evidence_ids = supervisor._ai_answer('REC-2001', 'What is the status?')
     if answer:
         print(f"✓ AI Answer: {answer[:200]}")
         print(f"✓ Tools: {tools}")
@@ -41,7 +41,7 @@ print("\n" + "="*60)
 print("Testing full chat method...")
 print("="*60)
 try:
-    result = supervisor.chat('case_001', 'What is the status?')
+    result = supervisor.chat('REC-2001', 'What is the status?')
     print(f"✓ Chat successful")
     print(f"✓ Response: {result.message.content[:200]}")
     print(f"✓ Tools used: {result.message.tools_used}")

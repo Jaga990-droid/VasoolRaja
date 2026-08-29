@@ -39,11 +39,24 @@ def test_demo_seed_quarantines_ground_truth_and_label_data():
 
     assert seeded.status_code == 200
     cases = seeded.json()
-    assert len(cases) == 20
+    assert len(cases) == 10
+    assert {case["case_id"] for case in cases} == {f"REC-{number}" for number in range(2001, 2011)}
     serialised = str(cases).lower()
     assert "ground_truth" not in serialised
     assert "verified_outstanding" not in serialised
     assert all(document["name"] != "ground_truth.json" for case in cases for document in case["documents"])
+
+
+def test_demo_analyze_investigates_all_ten_cases_automatically():
+    response = client.post("/api/v1/demo/analyze")
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["total_cases"] == result["completed_cases"] == 10
+    assert result["failed_cases"] == 0
+    assert result["analysis_complete"] is True
+    assert len(result["cases"]) == 10
+    assert len(SUPERVISOR_RUNS) == 10
 
 
 def test_upload_preserves_document_and_returns_structured_finding_with_case_isolation():
@@ -357,7 +370,7 @@ def test_supervisor_investigation_chat_events_and_approval_endpoints():
     )
     assert chat.status_code == 200
     assert chat.json()["message"]["tools_used"] == ["calculate_current_outstanding"]
-    assert "100000" in chat.json()["message"]["content"]
+    assert "INR 1,00,000" in chat.json()["message"]["content"]
     assert len(client.get("/api/v1/cases/REC-2003/supervisor/conversation").json()) == 2
 
     approval = client.post(

@@ -141,7 +141,7 @@ def test_chat_calls_only_required_tools_and_persists_history():
     status = supervisor.chat("REC-2003", "What is happening with this case?")
 
     assert amount.message.tools_used == ["calculate_current_outstanding"]
-    assert "100000" in amount.message.content
+    assert "INR 1,00,000" in amount.message.content
     assert recommendation.message.tools_used == ["get_recommendation"]
     assert status.message.tools_used == ["get_case_summary", "get_timeline"]
     assert len(status.conversation) == 6

@@ -1,5 +1,0 @@
-PURCHASE ORDER
-PO Number: PO-VERIFY
-PO Date: 20 June 2026
-Quantity: 10
-Unit Price: INR 100

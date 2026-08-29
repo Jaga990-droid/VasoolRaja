@@ -35,6 +35,22 @@ from services.store import (
 from services.supervisor_tools import SupervisorTools
 
 
+def _plain_inr(value) -> str:
+    """Format a numeric value in familiar Indian grouping for plain-language chat."""
+    numeric = int(value)
+    sign = "-" if numeric < 0 else ""
+    digits = str(abs(numeric))
+    if len(digits) > 3:
+        tail = digits[-3:]
+        head = digits[:-3]
+        groups = []
+        while head:
+            groups.append(head[-2:])
+            head = head[:-2]
+        digits = ",".join(reversed(groups)) + "," + tail
+    return f"INR {sign}{digits}"
+
+
 class WorkflowState(TypedDict, total=False):
     case_id: str
     objective: str
@@ -614,9 +630,11 @@ Customer: {summary['customer']}
             if state is None:
                 return "No verified financial state is available yet. Start the investigation first.", ["calculate_current_outstanding"], []
             return (
-                f"Verified outstanding principal: {state.verified_outstanding}. Calculation: {state.invoice_principal} - "
-                f"{state.verified_payments} payments - {state.approved_credits} credits - "
-                f"{state.verified_contractual_deductions} contractual deductions.",
+                f"The verified amount to recover is {_plain_inr(state.verified_outstanding)}. "
+                f"This is the original invoice of {_plain_inr(state.invoice_principal)}, minus "
+                f"{_plain_inr(state.verified_payments)} in confirmed payments, "
+                f"{_plain_inr(state.approved_credits)} in approved credits, and "
+                f"{_plain_inr(state.verified_contractual_deductions)} in verified contract deductions.",
                 ["calculate_current_outstanding"], [],
             )
         if "document agent" in query or "document intelligence" in query:

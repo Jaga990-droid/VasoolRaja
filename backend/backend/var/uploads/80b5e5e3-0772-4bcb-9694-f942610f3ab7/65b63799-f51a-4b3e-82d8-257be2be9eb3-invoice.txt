@@ -1,2 +1,0 @@
-Invoice Number: INV-X
-Total Amount: INR 100

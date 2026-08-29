@@ -1,8 +1,0 @@
-INVOICE
-Invoice Number: INV-VERIFY
-Invoice Date: 01 July 2026
-PO Number: PO-VERIFY
-Quantity: 10
-Unit Price: INR 100
-Total (excl. tax): INR 1000
-Grand Total: INR 1180

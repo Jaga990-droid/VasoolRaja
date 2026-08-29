@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from agents.contract_intelligence import ContractIntelligenceAgent
 from contract_processing.loader import contract_paths
 from evaluation.contract_evaluator import run_contract_benchmark
@@ -78,6 +80,7 @@ def test_missing_contract_keeps_every_rule_not_found():
     assert result.evidence == []
 
 
+@pytest.mark.skipif(not (DATA / "case_001" / "contract.json").is_file(), reason="Optional data corpus is not installed")
 def test_structured_json_contract_extracts_interest_sla_and_arbitration():
     result = ContractIntelligenceAgent().analyze_paths(
         "case_001", [DATA / "case_001" / "contract.json"]

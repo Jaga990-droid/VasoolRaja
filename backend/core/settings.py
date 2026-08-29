@@ -37,7 +37,14 @@ def get_settings() -> Settings:
         load_dotenv(PROJECT_ROOT / ".env")
     except ImportError:
         pass
-    upload_root = Path(os.getenv("LOCAL_UPLOAD_ROOT", str(PROJECT_ROOT / "backend" / "var" / "uploads")))
+    configured_upload_root = Path(
+        os.getenv("LOCAL_UPLOAD_ROOT", str(PROJECT_ROOT / "backend" / "var" / "uploads"))
+    )
+    upload_root = (
+        configured_upload_root
+        if configured_upload_root.is_absolute()
+        else PROJECT_ROOT / configured_upload_root
+    )
     return Settings(
         gemini_api_key=os.getenv("GEMINI_API_KEY") or None,
         gemini_model=os.getenv("GEMINI_MODEL") or None,

@@ -8,6 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
+from evaluation.image_helpers import load_test_font
 
 from agents.contract_intelligence import ContractIntelligenceAgent
 from agents.document_intelligence import DocumentIntelligenceAgent
@@ -191,7 +192,7 @@ def _temporary_scenarios() -> list[ProtocolScenario]:
 
         scan_path = temp / "invoice-scan.png"
         image = Image.new("RGB", (1200, 320), "white")
-        font = ImageFont.truetype(r"C:\Windows\Fonts\arial.ttf", 42)
+        font = load_test_font(42)
         ImageDraw.Draw(image).text(
             (30, 30),
             "Invoice Number: FINAL-OCR-1\nSeller: OCR Seller\nBuyer: OCR Buyer\nTotal Amount: INR 500",

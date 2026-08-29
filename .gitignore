@@ -5,6 +5,8 @@ node_modules/
 .venv/
 .verify-venv/
 backend/var/
+backend/**/var/uploads/
+**/var/uploads/
 dist/
 *.tsbuildinfo
 supabase/.temp/

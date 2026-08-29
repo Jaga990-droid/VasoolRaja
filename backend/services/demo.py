@@ -12,6 +12,10 @@ def _safe_document_manifest(case_dir: Path, corpus: str) -> list[dict]:
     for source in sorted(path for path in case_dir.rglob('*') if path.is_file()):
         if source.name.lower() in EVALUATOR_ONLY_NAMES:
             continue
+        # A .pdf.txt file is the readable authoring source for a binary .pdf.
+        # When both exist, expose only the real PDF to the production pipeline.
+        if source.name.casefold().endswith('.pdf.txt') and source.with_suffix('').is_file():
+            continue
         documents.append({
             'id': f"{case_dir.name}-{source.relative_to(case_dir).as_posix()}",
             'name': source.name,

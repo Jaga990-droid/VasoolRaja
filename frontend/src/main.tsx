@@ -1,5 +1,9 @@
 import React, {FormEvent, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {createRoot} from 'react-dom/client';
+import {
+  Bar, BarChart, CartesianGrid, Cell, Legend, Pie, PieChart,
+  ResponsiveContainer, Tooltip, XAxis, YAxis,
+} from 'recharts';
 import './styles.css';
 import {
   AGENT_CHIP_LABEL, EVIDENCE_STRENGTH_COLOR, HEALTH_COLOR, LIFECYCLE_LABEL,
@@ -41,6 +45,14 @@ type Run = {case_id: string; lifecycle: string; route: string[]; tools_used: str
 type EvidenceClaim = {claim_id: string; claim: string; status: string; evidence_strength: string; support_score: number; contradiction_score: number; supporting_evidence: {evidence_id: string; document_name: string; extracted_text: string}[]; contradicting_evidence: {evidence_id: string; document_name: string; extracted_text: string}[]; missing_evidence: string[]; reasoning: string};
 type EvidenceFinding = {statistics: Record<string, number|Record<string, number>>; findings: EvidenceClaim[]; confidence: number; requires_review: boolean};
 type DatasetAnalysis = {total_cases: number; completed_cases: number; failed_cases: number; analysis_complete: boolean; errors: string[]};
+type StructuredFinding = {subject: string; status: string; detail: string; evidence_ids: string[]; confidence: number};
+type StructuredAgentResult = {
+  agent_name: string; case_id: string; status: string; summary: string;
+  findings: StructuredFinding[]; statistics: Record<string, number|string|boolean>;
+  evidence_ids: string[]; warnings: string[]; errors: string[]; confidence: number;
+  requires_review: boolean; provider: string;
+};
+type CaseDocument = {id: string; name: string; size: number; mime_type?: string; metadata?: Record<string, string>};
 
 const AGENTS = [['document','Document Intelligence'],['payment','Payment Reconciliation'],['contract','Contract Intelligence'],['evidence','Evidence'],['verification','Verification'],['recovery','Recovery Strategist'],['supervisor','AI Supervisor']] as const;
 
@@ -95,13 +107,19 @@ function EvidencePill({pctValue}: {pctValue: number}) {
 }
 
 function Donut({values, centerLabel}: {values: {label: string; value: number; color: string}[]; centerLabel: string}) {
-  const total = values.reduce((s, i) => s + i.value, 0) || 1;
-  let cursor = 0;
-  const stops = values.map(i => {const start = cursor; cursor += i.value / total * 100; return `${i.color} ${start}% ${cursor}%`});
+  const total = values.reduce((sum, item) => sum + item.value, 0);
   return (
     <div className="donut-wrap">
-      <div className="donut" style={{background: `conic-gradient(${stops.join(',') || '#e7edf5 0 100%'})`}}>
-        <div><strong>{values.reduce((s, v) => s + v.value, 0)}</strong><span>{centerLabel}</span></div>
+      <div className="rechart-donut">
+        <ResponsiveContainer width="100%" height="100%">
+          <PieChart>
+            <Pie data={values} dataKey="value" nameKey="label" innerRadius={52} outerRadius={76} paddingAngle={2}>
+              {values.map(item => <Cell key={item.label} fill={item.color}/>) }
+            </Pie>
+            <Tooltip/>
+          </PieChart>
+        </ResponsiveContainer>
+        <div className="donut-center"><strong>{total}</strong><span>{centerLabel}</span></div>
       </div>
       <div className="legend">{values.map(i => <span key={i.label}><i style={{background: i.color}}/>{i.label}<b>{i.value}</b></span>)}</div>
     </div>
@@ -109,19 +127,21 @@ function Donut({values, centerLabel}: {values: {label: string; value: number; co
 }
 
 function Bars({items, valueKey = 'count'}: {items: Record<string, any>[]; valueKey?: string}) {
-  const max = Math.max(1, ...items.map(i => Number(i[valueKey] || i.value || 0)));
+  const data = items.map(item => ({
+    label: item.label || item.bucket,
+    value: Number(item[valueKey] ?? item.value ?? 0),
+  }));
   return (
-    <div className="bars">
-      {items.map((i, index) => {
-        const value = Number(i[valueKey] ?? i.value ?? 0);
-        return (
-          <div className="bar-row" key={i.label || i.bucket || index}>
-            <span>{i.label || i.bucket}</span>
-            <div><i style={{width: `${value / max * 100}%`}}/></div>
-            <b>{valueKey === 'amount' ? money(value) : value}</b>
-          </div>
-        );
-      })}
+    <div className="rechart-bars">
+      <ResponsiveContainer width="100%" height="100%">
+        <BarChart data={data} layout="vertical" margin={{top: 4, right: 28, bottom: 4, left: 16}}>
+          <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#e7edf5"/>
+          <XAxis type="number" tickFormatter={valueKey === 'amount' ? value => `₹${Math.round(Number(value) / 1000)}k` : undefined}/>
+          <YAxis type="category" dataKey="label" width={88} tick={{fontSize: 11}}/>
+          <Tooltip formatter={value => valueKey === 'amount' ? money(Number(value)) : Number(value)}/>
+          <Bar dataKey="value" fill="#2563eb" radius={[0, 5, 5, 0]}/>
+        </BarChart>
+      </ResponsiveContainer>
     </div>
   );
 }
@@ -206,13 +226,14 @@ function agentDescription(agent: string) {
 }
 
 // ── Dashboard ─────────────────────────────────────────────────────────────────
-function Dashboard({refreshToken, onOpenCase}: {refreshToken: number; onOpenCase: (id: string) => void}) {
+function Dashboard({refreshToken, onOpenCase, onCaseCreated}: {refreshToken: number; onOpenCase: (id: string) => void; onCaseCreated: () => Promise<void>}) {
   const [summary, setSummary] = useState<Summary | null>(null);
   const [attention, setAttention] = useState<AttentionCase[]>([]);
   const [aging, setAging] = useState<Aging[]>([]);
   const [issues, setIssues] = useState<Issue[]>([]);
   const [error, setError] = useState('');
   const [expandedReason, setExpandedReason] = useState<string | null>(null);
+  const [showUpload, setShowUpload] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -234,7 +255,9 @@ function Dashboard({refreshToken, onOpenCase}: {refreshToken: number; onOpenCase
         eyebrow="Command center"
         heading="Receivables requiring attention"
         sub="These cases need your attention because of payment issues, missing evidence, disputes or recovery risk."
+        action={<button onClick={() => setShowUpload(true)}>+ Investigate Receivable</button>}
       />
+      {showUpload && <NewInvestigation onClose={() => setShowUpload(false)} onComplete={async id => {await onCaseCreated(); setShowUpload(false); onOpenCase(id)}}/>}
       <section className="kpi-grid">
         <Kpi
           label="Verified Amount to Recover"
@@ -276,6 +299,25 @@ function Dashboard({refreshToken, onOpenCase}: {refreshToken: number; onOpenCase
             : <Empty>No investigation issues detected.</Empty>
           }
         </article>
+      </section>
+
+      <section className="card chart-card portfolio-chart">
+        <CardHead title="Risk and evidence confidence by case" meta="Real Evidence Agent confidence and risk level across the ten supplied cases"/>
+        <ResponsiveContainer width="100%" height={260}>
+          <BarChart data={attention.map(item => ({
+            case_id: item.case_id,
+            evidence: item.evidence_health,
+            risk: item.risk === 'high' ? 100 : item.risk === 'medium' ? 60 : 25,
+          }))} margin={{top: 8, right: 14, left: 0, bottom: 4}}>
+            <CartesianGrid strokeDasharray="3 3" stroke="#e7edf5"/>
+            <XAxis dataKey="case_id" tick={{fontSize: 10}}/>
+            <YAxis domain={[0, 100]} tickFormatter={value => `${value}%`} tick={{fontSize: 10}}/>
+            <Tooltip formatter={value => `${value}%`}/>
+            <Legend/>
+            <Bar dataKey="evidence" name="Evidence confidence" fill="#2563eb" radius={[4, 4, 0, 0]}/>
+            <Bar dataKey="risk" name="Risk level" fill="#f59e0b" radius={[4, 4, 0, 0]}/>
+          </BarChart>
+        </ResponsiveContainer>
       </section>
 
       <section className="card table-card">
@@ -340,6 +382,39 @@ function Dashboard({refreshToken, onOpenCase}: {refreshToken: number; onOpenCase
         {!attention.length && <Empty>Everything looks healthy. No receivables currently require investigation.</Empty>}
       </section>
     </main>
+  );
+}
+
+function NewInvestigation({onClose, onComplete}: {onClose: () => void; onComplete: (caseId: string) => Promise<void>}) {
+  const [customer, setCustomer] = useState('');
+  const [files, setFiles] = useState<File[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!customer.trim() || !files.length) return;
+    setBusy(true); setError('');
+    try {
+      const created = await api<CaseItem>('/cases', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({customer: customer.trim()})});
+      for (const file of files) {
+        const body = new FormData(); body.append('file', file);
+        await api(`/cases/${created.case_id}/documents`, {method: 'POST', body});
+      }
+      await api(`/cases/${created.case_id}/investigate`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({days_overdue: 45})});
+      await onComplete(created.case_id);
+    } catch (e) {setError((e as Error).message)} finally {setBusy(false)}
+  };
+  return (
+    <div className="modal-backdrop" role="presentation" onMouseDown={e => {if (e.target === e.currentTarget) onClose()}}>
+      <form className="modal-card" onSubmit={submit}>
+        <div className="modal-head"><div><h2>Investigate a receivable</h2><p>Add the available source documents. The AI will run every specialist check automatically.</p></div><button type="button" className="modal-close" onClick={onClose}>×</button></div>
+        <label>Customer or account name<input value={customer} onChange={e => setCustomer(e.target.value)} placeholder="Example: Acme Retail" required/></label>
+        <label>Case documents<input type="file" multiple onChange={e => setFiles(Array.from(e.target.files || []))} accept=".pdf,.txt,.csv,.png,.jpg,.jpeg" required/></label>
+        <small>{files.length ? `${files.length} document${files.length === 1 ? '' : 's'} selected` : 'Upload invoices, payment records, contracts, credit notes, or supporting evidence.'}</small>
+        {error && <div className="alert error">{error}</div>}
+        <div className="modal-actions"><button type="button" className="reject-btn" onClick={onClose} disabled={busy}>Cancel</button><button disabled={busy || !customer.trim() || !files.length}>{busy ? 'AI is investigating…' : 'Upload and investigate'}</button></div>
+      </form>
+    </div>
   );
 }
 
@@ -527,14 +602,22 @@ function CaseWorkspace({caseId, onRefresh}: {caseId: string; onRefresh: () => vo
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [tab, setTab] = useState('overview');
+  const [agentResults, setAgentResults] = useState<Record<string, StructuredAgentResult | null>>({});
+  const [documents, setDocuments] = useState<CaseDocument[]>([]);
 
   const load = useCallback(async () => {
-    const [a, b] = await Promise.allSettled([
+    const [a, b, payment, contract, document, docs] = await Promise.allSettled([
       api<Run>(`/cases/${caseId}/supervisor`),
       api<EvidenceFinding>(`/cases/${caseId}/evidence/finding`),
+      api<StructuredAgentResult>(`/cases/${caseId}/agents/payment_reconciliation/result`),
+      api<StructuredAgentResult>(`/cases/${caseId}/agents/contract_intelligence/result`),
+      api<StructuredAgentResult>(`/cases/${caseId}/agents/document_intelligence/result`),
+      api<CaseDocument[]>(`/cases/${caseId}/documents`),
     ]);
     setRun(a.status === 'fulfilled' ? a.value : null);
     setEvidence(b.status === 'fulfilled' ? b.value : null);
+    setAgentResults({payments: payment.status === 'fulfilled' ? payment.value : null, contract: contract.status === 'fulfilled' ? contract.value : null, documents: document.status === 'fulfilled' ? document.value : null});
+    setDocuments(docs.status === 'fulfilled' ? docs.value : []);
   }, [caseId]);
 
   useEffect(() => {void load()}, [load]);
@@ -578,7 +661,9 @@ function CaseWorkspace({caseId, onRefresh}: {caseId: string; onRefresh: () => vo
           {tab === 'verification' && <VerificationPanel finding={run?.verification}/>}
           {tab === 'recommendation' && <RecommendationPanel recommendation={run?.recommendation}/>}
           {tab === 'ai supervisor' && <SupervisorChat caseId={caseId}/>}
-          {!['overview','evidence','verification','recommendation','ai supervisor'].includes(tab) && <AgentTab tab={tab} run={run}/>}
+          {tab === 'payments' && <SpecialistResultPanel titleText="Payment reconciliation" result={agentResults.payments}/>}
+          {tab === 'contract' && <SpecialistResultPanel titleText="Contract intelligence" result={agentResults.contract}/>}
+          {tab === 'documents' && <DocumentsPanel documents={documents} result={agentResults.documents}/>}
         </article>
         <aside className="card compact-flow">
           <CardHead title="Checks completed" meta="Investigation progress"/>
@@ -596,6 +681,17 @@ function CaseWorkspace({caseId, onRefresh}: {caseId: string; onRefresh: () => vo
 
 function CaseOverview({run, evidence}: {run: Run | null; evidence: EvidenceFinding | null}) {
   const stats = evidence?.statistics || {};
+  const financial = run?.verification?.financial_state;
+  const financeData = [
+    {label: 'Verified payments', value: Number(financial?.verified_payments || 0), color: '#10b981'},
+    {label: 'Valid credits', value: Number(financial?.approved_credits || 0), color: '#7c3aed'},
+    {label: 'Outstanding', value: Number(financial?.verified_outstanding || 0), color: '#2563eb'},
+  ];
+  const evidenceData = [
+    {label: 'Supported', value: Number(stats['supported_claims'] || 0), color: '#10b981'},
+    {label: 'Contradicted', value: Number(stats['contradicted_claims'] || 0) + Number(stats['conflicting_claims'] || 0), color: '#ef4444'},
+    {label: 'Missing', value: Number(stats['missing_evidence_claims'] || 0), color: '#f59e0b'},
+  ];
   return (
     <>
       <CardHead title="Case outcome" meta={run?.supervisor_message || 'Investigation has not run'}/>
@@ -605,6 +701,21 @@ function CaseOverview({run, evidence}: {run: Run | null; evidence: EvidenceFindi
         <div><strong>{Number(stats['missing_evidence_claims'] || 0)}</strong><span>Missing evidence</span></div>
         <div><strong>{VERIFICATION_STATUS_LABEL[run?.verification?.status || ''] || '—'}</strong><span>Verification</span></div>
       </div>
+      {run && <div className="case-chart-grid">
+        <div className="case-chart">
+          <h3>Invoice allocation</h3>
+          <ResponsiveContainer width="100%" height={210}>
+            <BarChart data={financeData} margin={{top: 8, right: 8, left: 8, bottom: 0}}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#e7edf5"/>
+              <XAxis dataKey="label" tick={{fontSize: 10}}/>
+              <YAxis tickFormatter={value => `₹${Math.round(Number(value) / 1000)}k`} tick={{fontSize: 10}}/>
+              <Tooltip formatter={value => money(Number(value))}/>
+              <Bar dataKey="value" radius={[5, 5, 0, 0]}>{financeData.map(item => <Cell key={item.label} fill={item.color}/>)}</Bar>
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+        <div className="case-chart"><h3>Evidence health</h3><Donut values={evidenceData} centerLabel="claims"/></div>
+      </div>}
       <h3 className="minor-title">Latest investigation</h3>
       {run
         ? <div className="event-list">{run.events.slice(-6).map(i => <div key={i.event_id}><i/><span><b>{AGENT_CHIP_LABEL[i.agent] || i.agent}</b>{i.message}</span></div>)}</div>
@@ -708,12 +819,28 @@ function RecommendationPanel({recommendation}: {recommendation?: Recommendation}
   );
 }
 
-function AgentTab({tab, run}: {tab: string; run: Run | null}) {
+function SpecialistResultPanel({titleText, result}: {titleText: string; result?: StructuredAgentResult | null}) {
+  if (!result) return <Empty>Run the investigation to generate this specialist analysis.</Empty>;
   return (
     <>
-      <CardHead title={title(tab)} meta="Specialist result — ask the AI Supervisor for details"/>
-      <p className="prose">Ask the AI Supervisor for the specific {tab} finding or inspect the related agent page. This view shows only review-ready results.</p>
-      {run ? <StatusBadge value={run.lifecycle}/> : <Empty>Start an investigation first.</Empty>}
+      <CardHead title={titleText} meta={result.summary}/>
+      <div className="specialist-summary"><StatusBadge value={result.status}/><EvidencePill pctValue={Math.round(result.confidence * 100)}/><span>{result.requires_review ? 'Your review is required' : 'Checks completed automatically'}</span></div>
+      <div className="score-grid specialist-stats">{Object.entries(result.statistics).slice(0, 4).map(([key, value]) => <div key={key}><strong>{key.includes('amount') || key.includes('outstanding') || key.includes('payments') || key.includes('credits') ? money(Number(value)) : String(value)}</strong><span>{translateStatus(key)}</span></div>)}</div>
+      <div className="specialist-findings">{result.findings.map((finding, index) => <article key={`${finding.subject}-${index}`}><div><b>{title(finding.subject)}</b><StatusBadge value={finding.status}/></div><p>{finding.detail}</p><small>{pct(finding.confidence)} confidence{finding.evidence_ids.length ? ` · ${finding.evidence_ids.length} evidence link(s)` : ''}</small></article>)}</div>
+      {result.warnings.map(warning => <p className="finding" key={warning}>⚠ {warning}</p>)}
+    </>
+  );
+}
+
+function DocumentsPanel({documents, result}: {documents: CaseDocument[]; result?: StructuredAgentResult | null}) {
+  return (
+    <>
+      <CardHead title="Source documents" meta={`${documents.length} case-owned document${documents.length === 1 ? '' : 's'} used by the investigation`}/>
+      <div className="document-list">{documents.map(document => {
+        const finding = result?.findings.find(item => item.subject === document.name);
+        return <article key={document.id}><span className="document-icon">DOC</span><div><b>{document.name}</b><p>{finding?.detail || 'Available to the investigation agents.'}</p><small>{document.size ? `${Math.max(1, Math.round(document.size / 1024))} KB` : 'Dataset source'}{finding ? ` · ${pct(finding.confidence)} confidence` : ''}</small></div><StatusBadge value={finding?.status || 'available'}/></article>;
+      })}</div>
+      {!documents.length && <Empty>No source documents are attached to this case.</Empty>}
     </>
   );
 }
@@ -1097,6 +1224,7 @@ function App() {
   }, []);
 
   const openCase = (id: string) => {window.location.hash = `/cases/${id}`; setPage(`/cases/${id}`)};
+  const refreshCases = async () => {const values = await api<CaseItem[]>('/cases'); setCases(values); setRefreshToken(v => v + 1)};
 
   let view: React.ReactNode;
   if (loading) view = (
@@ -1108,12 +1236,12 @@ function App() {
     </main>
   );
   else if (error) view = <PageError text={error}/>;
-  else if (page === '/dashboard') view = <Dashboard refreshToken={refreshToken} onOpenCase={openCase}/>;
+  else if (page === '/dashboard') view = <Dashboard refreshToken={refreshToken} onOpenCase={openCase} onCaseCreated={refreshCases}/>;
   else if (page === '/cases') view = <AllCases cases={cases} onOpenCase={openCase}/>;
   else if (page.startsWith('/agents/')) view = <AgentPage agent={page.split('/')[2]}/>;
   else if (page === '/supervisor') view = <SupervisorPage cases={cases}/>;
   else if (page.startsWith('/cases/')) view = <CaseWorkspace caseId={decodeURIComponent(page.split('/')[2])} onRefresh={() => setRefreshToken(v => v + 1)}/>;
-  else view = <Dashboard refreshToken={refreshToken} onOpenCase={openCase}/>;
+  else view = <Dashboard refreshToken={refreshToken} onOpenCase={openCase} onCaseCreated={refreshCases}/>;
 
   return <Shell page={page} setPage={setPage}>{view}</Shell>;
 }

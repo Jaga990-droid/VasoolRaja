@@ -20,7 +20,7 @@ def test_case_loading():
         resp = requests.post(f'{BASE_URL}/demo/seed')
         if resp.status_code == 200:
             data = resp.json()
-            case_count = len(data.get('cases', []))
+            case_count = len(data)
             print(f'   ✓ Loaded {case_count} demo cases')
             return True
         else:
@@ -50,7 +50,7 @@ def test_chat_endpoint():
     """Test 3: Chat Endpoint"""
     print('\n3. Testing AI-Powered Chat Endpoint...')
     try:
-        resp = requests.post(f'{BASE_URL}/cases/case_001/supervisor/chat', 
+        resp = requests.post(f'{BASE_URL}/cases/REC-2001/supervisor/chat',
                             json={'message': 'test question'})
         if resp.status_code in [200, 404]:
             print(f'   ✓ Chat endpoint exists (status: {resp.status_code})')
@@ -72,7 +72,7 @@ def test_investigation_workflow():
     print('\n4. Testing Full Investigation Workflow...')
     try:
         # Start investigation
-        resp = requests.post(f'{BASE_URL}/cases/case_001/investigate')
+        resp = requests.post(f'{BASE_URL}/cases/REC-2001/investigate')
         if resp.status_code == 200:
             data = resp.json()
             print(f'   ✓ Investigation started')
