@@ -6,6 +6,7 @@ from services.store import (
     CASES,
     CONTRACT_FINDINGS,
     DOCUMENT_FINDINGS,
+    DELIVERY_FINDINGS,
     EVIDENCE_FINDINGS,
     PAYMENT_FINDINGS,
     RECOVERY_RECOMMENDATIONS,
@@ -14,6 +15,7 @@ from services.store import (
     SUPERVISOR_EVENTS,
     SUPERVISOR_RUNS,
     VERIFICATION_FINDINGS,
+    RECOVERY_CASE_STATES,
 )
 
 
@@ -23,6 +25,7 @@ client = TestClient(app)
 def setup_function():
     CASES.clear()
     DOCUMENT_FINDINGS.clear()
+    DELIVERY_FINDINGS.clear()
     EVIDENCE_FINDINGS.clear()
     PAYMENT_FINDINGS.clear()
     CONTRACT_FINDINGS.clear()
@@ -32,6 +35,7 @@ def setup_function():
     SUPERVISOR_CONVERSATIONS.clear()
     SUPERVISOR_EVENTS.clear()
     SUPERVISOR_RUNS.clear()
+    RECOVERY_CASE_STATES.clear()
 
 
 def test_demo_seed_quarantines_ground_truth_and_label_data():
@@ -330,12 +334,19 @@ def test_supervisor_investigation_chat_events_and_approval_endpoints():
     assert investigation.status_code == 200
     body = investigation.json()
     assert body["route"] == [
-        "document", "payment", "contract", "evidence", "assess_conflicts", "verification", "strategy", "finalize"
+        "document", "contract", "delivery", "payment", "evidence",
+        "verification", "strategy", "request_approval",
     ]
     assert body["recommendation"]["primary_action"] == "negotiate"
     assert body["approval_required"] is True
     assert client.get("/api/v1/cases/REC-2003/events").json()
     assert client.get("/api/v1/cases/REC-2003/supervisor").status_code == 200
+    state = client.get("/api/v1/cases/REC-2003/supervisor/state")
+    assert state.status_code == 200
+    assert state.json()["state_version"] == "agentic-v2"
+    delivery = client.get("/api/v1/cases/REC-2003/agents/delivery_intelligence/result")
+    assert delivery.status_code == 200
+    assert delivery.json()["agent_name"] == "delivery_intelligence"
 
     summary = client.get("/api/v1/dashboard/summary")
     attention = client.get("/api/v1/dashboard/attention")

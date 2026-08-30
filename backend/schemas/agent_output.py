@@ -10,6 +10,7 @@ class AgentName(str, Enum):
     DOCUMENT = "document_intelligence"
     PAYMENT = "payment_reconciliation"
     CONTRACT = "contract_intelligence"
+    DELIVERY = "delivery_intelligence"
     EVIDENCE = "evidence"
     VERIFICATION = "verification"
     RECOVERY = "recovery_strategy"

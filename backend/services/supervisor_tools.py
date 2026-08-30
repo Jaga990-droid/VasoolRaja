@@ -10,6 +10,7 @@ from agents.payment_reconciliation import PaymentReconciliationAgent
 from agents.recovery_strategy import RecoveryStrategistAgent
 from agents.verification import VerificationAgent
 from agents.evidence import EvidenceAgent
+from agents.delivery_intelligence import DeliveryIntelligenceAgent
 from contract_processing.loader import contract_paths
 from models.domain import TimelineEvent
 from payment_processing.loader import load_payment_case_from_documents
@@ -28,6 +29,7 @@ from services.store import (
     CONTRACT_FINDINGS,
     DOCUMENT_FINDINGS,
     EVIDENCE_FINDINGS,
+    DELIVERY_FINDINGS,
     PAYMENT_FINDINGS,
     RECOVERY_RECOMMENDATIONS,
     SUPERVISOR_EVENTS,
@@ -46,6 +48,7 @@ class SupervisorTools:
         self.payment_agent = PaymentReconciliationAgent()
         self.contract_agent = ContractIntelligenceAgent()
         self.evidence_agent = EvidenceAgent()
+        self.delivery_agent = DeliveryIntelligenceAgent()
         self.verification_agent = VerificationAgent()
         self.strategy_agent = RecoveryStrategistAgent()
 
@@ -137,6 +140,10 @@ class SupervisorTools:
     def get_contract_summary(self, case_id: str):
         self._case(case_id)
         return CONTRACT_FINDINGS.get(case_id)
+
+    def get_delivery_summary(self, case_id: str):
+        self._case(case_id)
+        return DELIVERY_FINDINGS.get(case_id)
 
     def get_agent_findings(self, case_id: str) -> dict:
         return self._case(case_id).agent_findings
@@ -268,6 +275,17 @@ class SupervisorTools:
         state.agent_findings["evidence"] = finding.model_dump(mode="json")
         return finding
 
+    def run_delivery_agent(self, case_id: str, force: bool = False):
+        if not force and case_id in DELIVERY_FINDINGS:
+            return DELIVERY_FINDINGS[case_id]
+        findings = [item for item in DOCUMENT_FINDINGS.values() if item.case_id == case_id]
+        if not findings:
+            raise SupervisorToolError("Document findings are required before Delivery analysis")
+        finding = self.delivery_agent.analyze(case_id, findings)
+        DELIVERY_FINDINGS[case_id] = finding
+        self._case(case_id).agent_findings["delivery_intelligence"] = finding.model_dump(mode="json")
+        return finding
+
     def run_verification_agent(self, case_id: str, force: bool = False):
         if not force and case_id in VERIFICATION_FINDINGS:
             return VERIFICATION_FINDINGS[case_id]
@@ -344,6 +362,9 @@ class SupervisorTools:
                 claim.claim for claim in evidence.findings
                 if claim.status.value in {"contradicted", "conflicting", "ambiguous", "missing_evidence"}
             )
+        delivery = DELIVERY_FINDINGS.get(case_id)
+        if delivery and delivery.requires_review:
+            conflicts.extend(delivery.missing_information)
         return conflicts
 
     def append_event(
@@ -354,6 +375,7 @@ class SupervisorTools:
         lifecycle: CaseLifecycle,
         message: str,
         evidence_ids: list[str] | None = None,
+        **audit,
     ) -> SupervisorEvent:
         state = self._case(case_id)
         event = SupervisorEvent(
@@ -364,6 +386,7 @@ class SupervisorTools:
             lifecycle=lifecycle,
             message=message,
             evidence_ids=evidence_ids or [],
+            **audit,
         )
         SUPERVISOR_EVENTS.setdefault(case_id, []).append(event)
         CASE_LIFECYCLES[case_id] = lifecycle

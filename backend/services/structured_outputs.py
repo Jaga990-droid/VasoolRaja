@@ -6,6 +6,7 @@ from statistics import fmean
 from schemas.agent_output import AgentName, AgentResultStatus, StructuredAgentResult, StructuredFinding
 from schemas.contract_intelligence import ContractFinding, ContractRuleStatus
 from schemas.document_intelligence import DocumentFinding
+from schemas.delivery_intelligence import DeliveryFinding
 from schemas.evidence import EvidenceFinding
 from schemas.payment_reconciliation import PaymentFinding
 from schemas.recovery_strategy import RecoveryRecommendation
@@ -117,6 +118,39 @@ def contract_result(finding: ContractFinding) -> StructuredAgentResult:
         confidence=_mean([item.confidence for item in active]),
         requires_review=finding.analysis_status != "completed",
         provider="deterministic_clause_rules",
+    )
+
+
+def delivery_result(finding: DeliveryFinding) -> StructuredAgentResult:
+    status = AgentResultStatus.NEEDS_REVIEW if finding.requires_review else AgentResultStatus.COMPLETED
+    detail = (
+        f"Promised {finding.expected_delivery_date or 'unknown'}; "
+        f"actual {finding.actual_delivery_date or 'unknown'}; "
+        f"delay {finding.delay_days if finding.delay_days is not None else 'unknown'} day(s)."
+    )
+    return StructuredAgentResult(
+        agent_name=AgentName.DELIVERY,
+        case_id=finding.case_id,
+        status=status,
+        summary=finding.semantic_summary or "Delivery evidence was analyzed.",
+        findings=[StructuredFinding(
+            subject="delivery_performance",
+            status="needs_review" if finding.requires_review else "established",
+            detail=detail,
+            evidence_ids=finding.evidence_ids,
+            confidence=finding.confidence,
+        )],
+        statistics={
+            "delivery_delay_days": finding.delay_days or 0,
+            "ordered_quantity": finding.quantity_ordered or "unknown",
+            "delivered_quantity": finding.quantity_delivered or "unknown",
+            "missing_information": len(finding.missing_information),
+        },
+        evidence_ids=finding.evidence_ids,
+        warnings=[*finding.warnings, *finding.missing_information],
+        confidence=finding.confidence,
+        requires_review=finding.requires_review,
+        provider=finding.reasoning_provider,
     )
 
 

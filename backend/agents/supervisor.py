@@ -12,11 +12,16 @@ from core.gemini_resilience import GeminiCircuitBreaker
 from core.settings import get_settings
 from schemas.supervisor import (
     CaseLifecycle,
+    RecoveryCaseState,
+    SupervisorAgentName,
     SupervisorApprovalRequest,
     SupervisorChatMessage,
     SupervisorChatResponse,
     SupervisorStructuredResponse,
     SupervisorEventType,
+    SupervisorDecision,
+    SupervisorDecisionType,
+    SupervisorExecutionRecord,
     SupervisorRunRequest,
     SupervisorRunResult,
 )
@@ -25,14 +30,18 @@ from services.store import (
     CONTRACT_FINDINGS,
     DOCUMENT_FINDINGS,
     EVIDENCE_FINDINGS,
+    DELIVERY_FINDINGS,
     PAYMENT_FINDINGS,
     RECOVERY_RECOMMENDATIONS,
     SUPERVISOR_CONVERSATIONS,
     SUPERVISOR_EVENTS,
     SUPERVISOR_RUNS,
     VERIFICATION_FINDINGS,
+    RECOVERY_CASE_STATES,
+    CASE_LIFECYCLES,
 )
 from services.supervisor_tools import SupervisorTools
+from services.supervisor_policy import MAX_AGENT_RETRIES, MAX_DUPLICATE_ACTIONS, SupervisorPolicy
 
 
 def _plain_inr(value) -> str:
@@ -61,42 +70,32 @@ class WorkflowState(TypedDict, total=False):
     assessed: bool
     conflicts: list[str]
     supervisor_message: str
+    recovery_state: RecoveryCaseState
+    decision: SupervisorDecision
 
 
 class SupervisorAgent:
     """The seventh agent: workflow controller and user-facing recovery manager."""
 
-    def __init__(self, tools: SupervisorTools | None = None):
+    def __init__(self, tools: SupervisorTools | None = None, policy: SupervisorPolicy | None = None):
         self.tools = tools or SupervisorTools()
+        self.policy = policy or SupervisorPolicy()
         self.gemini = GeminiDocumentExtractor()
         builder = StateGraph(WorkflowState)
-        builder.add_node("plan", self._plan)
-        builder.add_node("document", self._document)
-        builder.add_node("payment", self._payment)
-        builder.add_node("contract", self._contract)
-        builder.add_node("evidence", self._evidence)
-        builder.add_node("assess_conflicts", self._assess_conflicts)
-        builder.add_node("verification", self._verification)
-        builder.add_node("strategy", self._strategy)
-        builder.add_node("finalize", self._finalize)
-        builder.add_edge(START, "plan")
-        builder.add_conditional_edges("plan", self._route, {
-            "document": "document",
-            "payment": "payment",
-            "contract": "contract",
-            "evidence": "evidence",
-            "assess_conflicts": "assess_conflicts",
-            "verification": "verification",
-            "strategy": "strategy",
-            "finalize": "finalize",
-        })
-        for node in ("document", "payment", "contract", "evidence", "assess_conflicts", "verification", "strategy"):
-            builder.add_edge(node, "plan")
-        builder.add_edge("finalize", END)
+        builder.add_node("decide", self._decide_next_action)
+        builder.add_node("execute", self._execute_decision)
+        builder.add_node("terminal", self._apply_terminal_decision)
+        builder.add_edge(START, "decide")
+        builder.add_conditional_edges("decide", self._decision_route, {"execute": "execute", "terminal": "terminal"})
+        builder.add_edge("execute", "decide")
+        builder.add_edge("terminal", END)
         self.graph = builder.compile()
 
     def run(self, case_id: str, request: SupervisorRunRequest) -> SupervisorRunResult:
         self.tools.get_case_state(case_id)
+        if request.force_refresh:
+            self._invalidate_case(case_id, SupervisorAgentName.DOCUMENT)
+            RECOVERY_CASE_STATES.pop(case_id, None)
         self.tools.append_event(
             case_id,
             SupervisorEventType.INVESTIGATION_STARTED,
@@ -111,10 +110,11 @@ class SupervisorAgent:
             "force_refresh": request.force_refresh,
             "route": [],
             "tools_used": ["get_case_state"],
-            "assessed": False,
-        }, config={"recursion_limit": 36})
+        }, config={"recursion_limit": 64})
         verification = VERIFICATION_FINDINGS.get(case_id)
         recommendation = RECOVERY_RECOMMENDATIONS.get(case_id)
+        canonical = state.get("recovery_state") or self._sync_case_state(case_id)
+        decision = state.get("decision") or canonical.supervisor_decision
         result = SupervisorRunResult(
             case_id=case_id,
             lifecycle=self.tools.get_case_summary(case_id)["lifecycle"],
@@ -124,35 +124,280 @@ class SupervisorAgent:
             events=list(SUPERVISOR_EVENTS.get(case_id, [])),
             verification=verification,
             recommendation=recommendation,
+            approval_required=bool(decision and decision.approval_required),
             supervisor_message=state.get("supervisor_message", "Investigation completed and awaits review."),
+            decision=decision,
+            case_state=canonical,
+            execution_history=list(canonical.execution_history),
         )
         SUPERVISOR_RUNS[case_id] = result
         return result
 
     @staticmethod
-    def _plan(state: WorkflowState) -> WorkflowState:
-        return state
+    def _decision_route(state: WorkflowState) -> str:
+        terminal = {
+            SupervisorDecisionType.REQUEST_MISSING_DOCUMENT,
+            SupervisorDecisionType.REQUEST_PAYMENT_CONFIRMATION,
+            SupervisorDecisionType.HUMAN_REVIEW,
+            SupervisorDecisionType.REQUEST_APPROVAL,
+            SupervisorDecisionType.EXECUTE_APPROVED_ACTION,
+            SupervisorDecisionType.RESOLVE_CASE,
+        }
+        return "terminal" if state["decision"].decision in terminal else "execute"
+
+    def _decide_next_action(self, state: WorkflowState) -> WorkflowState:
+        case_id = state["case_id"]
+        canonical = self._sync_case_state(case_id)
+        canonical.iteration_count += 1
+        decision = self.policy.decide(canonical)
+        signature = f"{decision.decision.value}:{decision.target_agent.value if decision.target_agent else '-'}"
+        if (
+            decision.decision not in {
+                SupervisorDecisionType.REQUEST_MISSING_DOCUMENT,
+                SupervisorDecisionType.REQUEST_PAYMENT_CONFIRMATION,
+                SupervisorDecisionType.HUMAN_REVIEW,
+                SupervisorDecisionType.REQUEST_APPROVAL,
+                SupervisorDecisionType.RESOLVE_CASE,
+            }
+            and canonical.previous_actions.count(signature) >= MAX_DUPLICATE_ACTIONS
+        ):
+            decision = SupervisorDecision(
+                case_id=case_id,
+                decision=SupervisorDecisionType.HUMAN_REVIEW,
+                reason="The same action was selected repeatedly without new evidence; loop protection stopped the investigation.",
+                case_status=CaseLifecycle.HUMAN_REVIEW,
+                blocking_issues=[f"Repeated action: {signature}"],
+                human_review_required=True,
+                confidence=1.0,
+                next_expected_state=CaseLifecycle.HUMAN_REVIEW,
+            )
+            signature = f"{decision.decision.value}:-"
+            self.tools.append_event(
+                case_id, SupervisorEventType.LOOP_DETECTED, "Supervisor", CaseLifecycle.HUMAN_REVIEW,
+                decision.reason, decision=decision.decision, reason=decision.reason,
+            )
+        canonical.previous_actions.append(signature)
+        canonical.supervisor_decision = decision
+        canonical.lifecycle = decision.case_status
+        canonical.human_review_required = decision.human_review_required
+        canonical.approval_required = decision.approval_required
+        record = SupervisorExecutionRecord(
+            iteration=canonical.iteration_count,
+            decision=decision.decision,
+            target_agent=decision.target_agent,
+            reason=decision.reason,
+            input_state=self._audit_snapshot(canonical),
+            evidence_ids=decision.evidence_ids,
+            human_intervention=decision.human_review_required or decision.approval_required,
+        )
+        canonical.execution_history.append(record)
+        RECOVERY_CASE_STATES[case_id] = canonical
+        self.tools.append_event(
+            case_id, SupervisorEventType.SUPERVISOR_DECISION, "Supervisor", decision.case_status,
+            decision.reason, decision.evidence_ids,
+            decision=decision.decision, reason=decision.reason,
+            input_state=record.input_state, result="selected",
+            human_intervention=record.human_intervention,
+        )
+        updated = dict(state)
+        updated["recovery_state"] = canonical
+        updated["decision"] = decision
+        return updated
+
+    def _execute_decision(self, state: WorkflowState) -> WorkflowState:
+        decision = state["decision"]
+        canonical = state["recovery_state"]
+        target = decision.target_agent
+        updated = dict(state)
+        try:
+            if decision.decision == SupervisorDecisionType.SKIP_AGENT and target:
+                if target not in canonical.skipped_agents:
+                    canonical.skipped_agents.append(target)
+                updated["route"] = [*state.get("route", []), f"skip:{target.value}"]
+                self.tools.append_event(
+                    state["case_id"], SupervisorEventType.AGENT_SKIPPED, "Supervisor",
+                    CaseLifecycle.INVESTIGATING, decision.reason,
+                    decision=decision.decision, reason=decision.reason, result="skipped",
+                )
+                self._complete_record(canonical, "skipped", f"Skipped {target.value} as unnecessary.")
+            elif target:
+                if decision.decision == SupervisorDecisionType.RECONCILE_CONFLICT:
+                    self.tools.append_event(
+                        state["case_id"], SupervisorEventType.CONFLICT_DETECTED, "Supervisor",
+                        CaseLifecycle.CONFLICT_DETECTED, decision.reason, decision.evidence_ids,
+                        decision=decision.decision, reason=decision.reason,
+                    )
+                self._invalidate_case(state["case_id"], target, preserve_target=decision.decision != SupervisorDecisionType.RETRY_AGENT)
+                force = decision.decision == SupervisorDecisionType.RETRY_AGENT
+                action_state = dict(state)
+                action_state["force_refresh"] = force
+                handlers = {
+                    SupervisorAgentName.DOCUMENT: self._document,
+                    SupervisorAgentName.PAYMENT: self._payment,
+                    SupervisorAgentName.CONTRACT: self._contract,
+                    SupervisorAgentName.DELIVERY: self._delivery,
+                    SupervisorAgentName.EVIDENCE: self._evidence,
+                    SupervisorAgentName.VERIFICATION: self._verification,
+                    SupervisorAgentName.STRATEGY: self._strategy,
+                }
+                updated = handlers[target](action_state)
+                canonical.last_failed_agent = None
+                self._complete_record(canonical, "completed", f"{target.value} completed and updated the case state.")
+            else:
+                raise ValueError(f"{decision.decision.value} requires a target agent")
+        except (ValueError, RuntimeError) as exc:
+            if target is None:
+                raise
+            retries = canonical.agent_retries.get(target.value, 0) + 1
+            canonical.agent_retries[target.value] = retries
+            canonical.last_failed_agent = target
+            self._complete_record(canonical, "failed", f"{target.value} failed safely: {type(exc).__name__}")
+        RECOVERY_CASE_STATES[state["case_id"]] = canonical
+        updated["recovery_state"] = canonical
+        return updated
+
+    def _apply_terminal_decision(self, state: WorkflowState) -> WorkflowState:
+        case_id = state["case_id"]
+        decision = state["decision"]
+        event_type = {
+            SupervisorDecisionType.REQUEST_MISSING_DOCUMENT: SupervisorEventType.INFORMATION_REQUESTED,
+            SupervisorDecisionType.REQUEST_PAYMENT_CONFIRMATION: SupervisorEventType.PAYMENT_CONFIRMATION_REQUESTED,
+            SupervisorDecisionType.HUMAN_REVIEW: SupervisorEventType.APPROVAL_REQUIRED,
+            SupervisorDecisionType.REQUEST_APPROVAL: SupervisorEventType.APPROVAL_REQUIRED,
+            SupervisorDecisionType.EXECUTE_APPROVED_ACTION: SupervisorEventType.ACTION_EXECUTED,
+            SupervisorDecisionType.RESOLVE_CASE: SupervisorEventType.CASE_RESOLVED,
+        }[decision.decision]
+        self.tools.append_event(
+            case_id, event_type, "Supervisor", decision.case_status, decision.reason,
+            decision.evidence_ids, decision=decision.decision, reason=decision.reason,
+            output_summary=decision.reason, result="terminal",
+            human_intervention=decision.human_review_required or decision.approval_required,
+        )
+        canonical = state["recovery_state"]
+        self._complete_record(canonical, "terminal", decision.reason)
+        canonical.lifecycle = decision.case_status
+        RECOVERY_CASE_STATES[case_id] = canonical
+        updated = dict(state)
+        updated["recovery_state"] = canonical
+        updated["route"] = [*state.get("route", []), decision.decision.value.casefold()]
+        updated["tools_used"] = [*state.get("tools_used", []), decision.decision.value.casefold()]
+        updated["supervisor_message"] = decision.reason
+        return updated
+
+    def _delivery(self, state: WorkflowState) -> WorkflowState:
+        case_id = state["case_id"]
+        self.tools.append_event(
+            case_id, SupervisorEventType.DELIVERY_AGENT_STARTED, "Delivery Intelligence",
+            CaseLifecycle.INVESTIGATING, "I'm establishing delivery timing, quantity, condition, and acceptance from cited records.",
+        )
+        finding = self.tools.run_delivery_agent(case_id, force=state.get("force_refresh", False))
+        self.tools.append_event(
+            case_id, SupervisorEventType.DELIVERY_AGENT_COMPLETED, "Delivery Intelligence",
+            CaseLifecycle.INVESTIGATING, finding.semantic_summary or "Delivery analysis completed.", finding.evidence_ids,
+        )
+        return self._advanced(state, "delivery", "run_delivery_agent")
+
+    def _sync_case_state(self, case_id: str) -> RecoveryCaseState:
+        previous = RECOVERY_CASE_STATES.get(case_id)
+        documents = [item for item in DOCUMENT_FINDINGS.values() if item.case_id == case_id]
+        completed: list[SupervisorAgentName] = []
+        if documents:
+            completed.append(SupervisorAgentName.DOCUMENT)
+        for name, store in (
+            (SupervisorAgentName.PAYMENT, PAYMENT_FINDINGS),
+            (SupervisorAgentName.CONTRACT, CONTRACT_FINDINGS),
+            (SupervisorAgentName.DELIVERY, DELIVERY_FINDINGS),
+            (SupervisorAgentName.EVIDENCE, EVIDENCE_FINDINGS),
+            (SupervisorAgentName.VERIFICATION, VERIFICATION_FINDINGS),
+            (SupervisorAgentName.STRATEGY, RECOVERY_RECOMMENDATIONS),
+        ):
+            if case_id in store:
+                completed.append(name)
+        conflicts = self.tools.detect_conflicts(case_id)
+        verification = VERIFICATION_FINDINGS.get(case_id)
+        delivery = DELIVERY_FINDINGS.get(case_id)
+        missing = []
+        if delivery:
+            missing.extend(delivery.missing_information)
+        if verification:
+            missing.extend(verification.missing_evidence)
+        all_agents = list(SupervisorAgentName)
+        skipped = list(previous.skipped_agents) if previous else []
+        canonical = RecoveryCaseState(
+            case_id=case_id,
+            lifecycle=CASE_LIFECYCLES.get(case_id, CaseLifecycle.NEW),
+            document_findings=[item.model_dump(mode="json") for item in documents],
+            payment_finding=PAYMENT_FINDINGS[case_id].model_dump(mode="json") if case_id in PAYMENT_FINDINGS else None,
+            contract_finding=CONTRACT_FINDINGS[case_id].model_dump(mode="json") if case_id in CONTRACT_FINDINGS else None,
+            delivery_finding=DELIVERY_FINDINGS[case_id].model_dump(mode="json") if case_id in DELIVERY_FINDINGS else None,
+            evidence_finding=EVIDENCE_FINDINGS[case_id].model_dump(mode="json") if case_id in EVIDENCE_FINDINGS else None,
+            verification_result=verification.model_dump(mode="json") if verification else None,
+            strategy_result=RECOVERY_RECOMMENDATIONS[case_id].model_dump(mode="json") if case_id in RECOVERY_RECOMMENDATIONS else None,
+            supervisor_decision=previous.supervisor_decision if previous else None,
+            completed_agents=completed,
+            skipped_agents=skipped,
+            pending_agents=[item for item in all_agents if item not in completed and item not in skipped],
+            conflicts=conflicts,
+            missing_information=sorted(set(missing)),
+            human_review_required=bool(verification and verification.human_review_required),
+            approval_required=bool(previous and previous.approval_required),
+            execution_history=list(previous.execution_history) if previous else [],
+            iteration_count=previous.iteration_count if previous else 0,
+            agent_retries=dict(previous.agent_retries) if previous else {},
+            previous_actions=list(previous.previous_actions) if previous else [],
+            last_failed_agent=previous.last_failed_agent if previous else None,
+        )
+        RECOVERY_CASE_STATES[case_id] = canonical
+        return canonical
 
     @staticmethod
-    def _route(state: WorkflowState) -> str:
-        case_id = state["case_id"]
-        route = state.get("route", [])
-        refresh = state.get("force_refresh", False)
-        if "document" not in route and (refresh or not any(item.case_id == case_id for item in DOCUMENT_FINDINGS.values())):
-            return "document"
-        if "payment" not in route and (refresh or case_id not in PAYMENT_FINDINGS):
-            return "payment"
-        if "contract" not in route and (refresh or case_id not in CONTRACT_FINDINGS):
-            return "contract"
-        if "evidence" not in route and (refresh or case_id not in EVIDENCE_FINDINGS):
-            return "evidence"
-        if not state.get("assessed", False):
-            return "assess_conflicts"
-        if "verification" not in route and (refresh or case_id not in VERIFICATION_FINDINGS):
-            return "verification"
-        if "strategy" not in route and (refresh or case_id not in RECOVERY_RECOMMENDATIONS):
-            return "strategy"
-        return "finalize"
+    def _audit_snapshot(state: RecoveryCaseState) -> dict:
+        return {
+            "lifecycle": state.lifecycle.value,
+            "completed_agents": [item.value for item in state.completed_agents],
+            "skipped_agents": [item.value for item in state.skipped_agents],
+            "conflict_count": len(state.conflicts),
+            "missing_information_count": len(state.missing_information),
+            "verification_status": (state.verification_result or {}).get("status"),
+            "financial_state_final": bool(((state.verification_result or {}).get("financial_state") or {}).get("is_final", False)),
+        }
+
+    @staticmethod
+    def _complete_record(state: RecoveryCaseState, result: str, summary: str) -> None:
+        if state.execution_history:
+            state.execution_history[-1].result = result
+            state.execution_history[-1].output_summary = summary
+
+    @staticmethod
+    def _invalidate_case(case_id: str, target: SupervisorAgentName, preserve_target: bool = False) -> None:
+        dependencies = {
+            SupervisorAgentName.DOCUMENT: list(SupervisorAgentName),
+            SupervisorAgentName.PAYMENT: [SupervisorAgentName.PAYMENT, SupervisorAgentName.EVIDENCE, SupervisorAgentName.VERIFICATION, SupervisorAgentName.STRATEGY],
+            SupervisorAgentName.CONTRACT: [SupervisorAgentName.CONTRACT, SupervisorAgentName.EVIDENCE, SupervisorAgentName.VERIFICATION, SupervisorAgentName.STRATEGY],
+            SupervisorAgentName.DELIVERY: [SupervisorAgentName.DELIVERY, SupervisorAgentName.EVIDENCE, SupervisorAgentName.VERIFICATION, SupervisorAgentName.STRATEGY],
+            SupervisorAgentName.EVIDENCE: [SupervisorAgentName.EVIDENCE, SupervisorAgentName.VERIFICATION, SupervisorAgentName.STRATEGY],
+            SupervisorAgentName.VERIFICATION: [SupervisorAgentName.VERIFICATION, SupervisorAgentName.STRATEGY],
+            SupervisorAgentName.STRATEGY: [SupervisorAgentName.STRATEGY],
+        }
+        agents = dependencies[target]
+        if preserve_target:
+            agents = [item for item in agents if item != target]
+        for agent in agents:
+            if agent == SupervisorAgentName.DOCUMENT:
+                for key in [key for key, value in DOCUMENT_FINDINGS.items() if value.case_id == case_id]:
+                    DOCUMENT_FINDINGS.pop(key, None)
+            elif agent == SupervisorAgentName.PAYMENT:
+                PAYMENT_FINDINGS.pop(case_id, None)
+            elif agent == SupervisorAgentName.CONTRACT:
+                CONTRACT_FINDINGS.pop(case_id, None)
+            elif agent == SupervisorAgentName.DELIVERY:
+                DELIVERY_FINDINGS.pop(case_id, None)
+            elif agent == SupervisorAgentName.EVIDENCE:
+                EVIDENCE_FINDINGS.pop(case_id, None)
+            elif agent == SupervisorAgentName.VERIFICATION:
+                VERIFICATION_FINDINGS.pop(case_id, None)
+            elif agent == SupervisorAgentName.STRATEGY:
+                RECOVERY_RECOMMENDATIONS.pop(case_id, None)
 
     def _document(self, state: WorkflowState) -> WorkflowState:
         case_id = state["case_id"]
@@ -223,20 +468,6 @@ class SupervisorAgent:
         )
         return self._advanced(state, "evidence", "run_evidence_agent")
 
-    def _assess_conflicts(self, state: WorkflowState) -> WorkflowState:
-        case_id = state["case_id"]
-        conflicts = self.tools.detect_conflicts(case_id)
-        if conflicts:
-            self.tools.append_event(
-                case_id, SupervisorEventType.CONFLICT_DETECTED, "Supervisor",
-                CaseLifecycle.CONFLICT_DETECTED,
-                "I found evidence conflicts or missing support that may affect the balance. I'm triggering independent verification.",
-            )
-        updated = self._advanced(state, "assess_conflicts", "get_conflicts")
-        updated["assessed"] = True
-        updated["conflicts"] = conflicts
-        return updated
-
     def _verification(self, state: WorkflowState) -> WorkflowState:
         case_id = state["case_id"]
         self.tools.append_event(
@@ -288,22 +519,6 @@ class SupervisorAgent:
             finding.evidence_ids,
         )
         return self._advanced(state, "strategy", "run_strategy_agent")
-
-    def _finalize(self, state: WorkflowState) -> WorkflowState:
-        case_id = state["case_id"]
-        recommendation = RECOVERY_RECOMMENDATIONS.get(case_id)
-        action = recommendation.primary_action.value if recommendation else "human_review"
-        lifecycle = CaseLifecycle.HUMAN_REVIEW if action == "human_review" else CaseLifecycle.ACTION_REQUIRED
-        message = f"The investigation is complete. The recommended action is {action} and is ready for your review."
-        self.tools.append_event(
-            case_id, SupervisorEventType.APPROVAL_REQUIRED, "Supervisor", lifecycle, message,
-            recommendation.evidence_ids if recommendation else [],
-        )
-        updated = dict(state)
-        updated["supervisor_message"] = message
-        updated["route"] = [*state.get("route", []), "finalize"]
-        updated["tools_used"] = [*state.get("tools_used", []), "request_human_review"]
-        return updated
 
     @staticmethod
     def _advanced(state: WorkflowState, node: str, tool: str) -> WorkflowState:
@@ -763,12 +978,53 @@ Customer: {summary['customer']}
             message = "Revision was requested; the recommendation remains unexecuted."
         if request.note:
             message += f" Reviewer note: {request.note}"
-        self.tools.append_event(case_id, event_type, "Supervisor", lifecycle, message)
+        canonical = self._sync_case_state(case_id)
+        canonical.lifecycle = lifecycle
+        canonical.approval_required = False
+        canonical.human_review_required = request.decision != "approved"
+        decision_type = (
+            SupervisorDecisionType.EXECUTE_APPROVED_ACTION
+            if request.decision == "approved" else SupervisorDecisionType.HUMAN_REVIEW
+        )
+        canonical.supervisor_decision = SupervisorDecision(
+            case_id=case_id,
+            decision=decision_type,
+            reason=message,
+            case_status=lifecycle,
+            human_review_required=request.decision != "approved",
+            approval_required=False,
+            confidence=1.0,
+            evidence_ids=list(RECOVERY_RECOMMENDATIONS[case_id].evidence_ids),
+            next_expected_state=(CaseLifecycle.ACTION_PREPARED if request.decision == "approved" else CaseLifecycle.HUMAN_REVIEW),
+        )
+        canonical.iteration_count += 1
+        canonical.execution_history.append(SupervisorExecutionRecord(
+            iteration=canonical.iteration_count,
+            decision=decision_type,
+            reason=message,
+            input_state=self._audit_snapshot(canonical),
+            output_summary="Human approval recorded; no external action executed." if request.decision == "approved" else message,
+            evidence_ids=list(RECOVERY_RECOMMENDATIONS[case_id].evidence_ids),
+            result="approved" if request.decision == "approved" else request.decision,
+            human_intervention=True,
+        ))
+        RECOVERY_CASE_STATES[case_id] = canonical
+        self.tools.append_event(
+            case_id, event_type, "Supervisor", lifecycle, message,
+            canonical.supervisor_decision.evidence_ids,
+            decision=decision_type, reason=message,
+            input_state=self._audit_snapshot(canonical), result=request.decision,
+            human_intervention=True,
+        )
         previous = SUPERVISOR_RUNS[case_id]
         updated = previous.model_copy(update={
             "lifecycle": lifecycle,
             "events": list(SUPERVISOR_EVENTS[case_id]),
             "supervisor_message": message,
+            "approval_required": False,
+            "decision": canonical.supervisor_decision,
+            "case_state": canonical,
+            "execution_history": list(canonical.execution_history),
         })
         SUPERVISOR_RUNS[case_id] = updated
         return updated

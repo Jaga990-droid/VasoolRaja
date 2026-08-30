@@ -92,7 +92,7 @@
 
 **Responsibility:** coordinate the five tested specialists and act as the user-facing case manager. It plans from current `CaseState`, runs only missing or explicitly refreshed stages, observes their real results, routes conflicts to Verification, obtains a safe Strategy recommendation, persists lifecycle events, and explains the case through controlled tools.
 
-**Workflow:** a compiled LangGraph conditionally routes `document -> payment -> contract -> evidence -> assess_conflicts -> verification -> strategy -> finalize`. Every specialist node returns to the planner, so completed findings are reused and a forced refresh executes each requested stage only once.
+**Workflow:** a compiled LangGraph alternates `Supervisor decision -> one specialist or control action -> refreshed canonical case state -> Supervisor decision`. The Supervisor can run, skip, revisit, or retry specialists; request missing information; reconcile conflicts; enforce verification before strategy; and stop for approval or human review. Every decision is structured and audited, while completed findings are reused unless their dependencies are invalidated.
 
 **Conversation:** case chat persists user and assistant history. Deterministic intent routing selects only the minimum read, calculation, rerun, draft, or portfolio tool required. Answers expose tool names and evidence IDs without exposing hidden reasoning or treating document instructions as commands.
 

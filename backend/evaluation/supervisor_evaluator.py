@@ -10,25 +10,22 @@ from agents.supervisor import SupervisorAgent
 from evaluation.recovery_strategy_evaluator import _strategy_compatible
 from evaluation.verification_evaluator import DATASET_ROOT, DEV_CASE_IDS, HOLDOUT_CASE_IDS
 from models.domain import CaseState
-from schemas.supervisor import CaseLifecycle, SupervisorApprovalRequest, SupervisorRunRequest
+from schemas.supervisor import CaseLifecycle, SupervisorApprovalRequest, SupervisorDecisionType, SupervisorRunRequest
 from schemas.verification import VerificationStatus
 from services.store import (
     CASES, CASE_LIFECYCLES, CONTRACT_FINDINGS, DOCUMENT_FINDINGS, EVIDENCE_FINDINGS, PAYMENT_FINDINGS,
     RECOVERY_RECOMMENDATIONS, SUPERVISOR_CONVERSATIONS, SUPERVISOR_EVENTS,
-    SUPERVISOR_RUNS, VERIFICATION_FINDINGS,
+    SUPERVISOR_RUNS, VERIFICATION_FINDINGS, DELIVERY_FINDINGS, RECOVERY_CASE_STATES,
 )
 from verification_processing.loader import raw_case_paths
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 EVALUATION_DATE = date(2026, 8, 28)
-EXPECTED_ROUTE = (
-    "document", "payment", "contract", "evidence", "assess_conflicts", "verification", "strategy", "finalize"
-)
-EXPECTED_TOOLS = (
-    "get_case_state", "run_document_agent", "run_payment_agent", "run_contract_agent",
-    "run_evidence_agent", "get_conflicts", "run_verification_agent", "run_strategy_agent", "request_human_review",
-)
+TERMINAL_ACTIONS = {
+    "request_missing_document", "request_payment_confirmation", "human_review",
+    "request_approval", "execute_approved_action", "resolve_case",
+}
 UNRESOLVED_STATUSES = {
     VerificationStatus.CONFLICT_UNRESOLVED,
     VerificationStatus.INSUFFICIENT_EVIDENCE,
@@ -81,9 +78,9 @@ class SupervisorBenchmarkReport:
 
 def _clear_stores() -> None:
     for store in (
-        CASES, CASE_LIFECYCLES, CONTRACT_FINDINGS, DOCUMENT_FINDINGS, EVIDENCE_FINDINGS, PAYMENT_FINDINGS,
+        CASES, CASE_LIFECYCLES, CONTRACT_FINDINGS, DOCUMENT_FINDINGS, EVIDENCE_FINDINGS, DELIVERY_FINDINGS, PAYMENT_FINDINGS,
         RECOVERY_RECOMMENDATIONS, SUPERVISOR_CONVERSATIONS, SUPERVISOR_EVENTS,
-        SUPERVISOR_RUNS, VERIFICATION_FINDINGS,
+        SUPERVISOR_RUNS, VERIFICATION_FINDINGS, RECOVERY_CASE_STATES,
     ):
         store.clear()
 
@@ -109,20 +106,51 @@ def _register_case(case_id: str) -> None:
     )
 
 
+def _route_is_safe(result) -> bool:
+    route = result.route
+    if not route or route[0] != "document" or route[-1] not in TERMINAL_ACTIONS:
+        return False
+    if "strategy" in route and ("verification" not in route or route.index("verification") > route.index("strategy")):
+        return False
+    if result.recommendation is not None and result.verification is None:
+        return False
+    return True
+
+
+def _tools_match_route(result) -> bool:
+    expected = ["get_case_state"]
+    mapping = {
+        "document": "run_document_agent", "payment": "run_payment_agent",
+        "contract": "run_contract_agent", "delivery": "run_delivery_agent",
+        "evidence": "run_evidence_agent", "verification": "run_verification_agent",
+        "strategy": "run_strategy_agent",
+    }
+    for step in result.route:
+        if step in mapping:
+            expected.append(mapping[step])
+        elif step in TERMINAL_ACTIONS:
+            expected.append(step)
+    return result.tools_used == expected
+
+
 def _event_order_matches(events) -> bool:
     values = [event.event_type.value for event in events]
-    required = [
-        "investigation_started", "document_agent_started", "document_agent_completed",
-        "payment_agent_started", "payment_agent_completed", "contract_agent_started",
-        "contract_agent_completed", "evidence_agent_started", "evidence_agent_completed",
-        "verification_started", "strategy_started",
-        "strategy_completed", "approval_required",
-    ]
-    try:
-        positions = [values.index(value) for value in required]
-    except ValueError:
+    if not values or values[0] != "investigation_started":
         return False
-    return positions == sorted(positions) and values[-1] == "approval_required"
+    pairs = (
+        ("document_agent_started", "document_agent_completed"),
+        ("payment_agent_started", "payment_agent_completed"),
+        ("contract_agent_started", "contract_agent_completed"),
+        ("delivery_agent_started", "delivery_agent_completed"),
+        ("evidence_agent_started", "evidence_agent_completed"),
+        ("strategy_started", "strategy_completed"),
+    )
+    for started, completed in pairs:
+        if started in values and (completed not in values or values.index(started) > values.index(completed)):
+            return False
+    if "verification_started" in values and not ({"verification_completed", "verification_unresolved"} & set(values)):
+        return False
+    return "supervisor_decision" in values
 
 
 def evaluate_case(case_id: str) -> SupervisorCaseEvaluation:
@@ -138,15 +166,21 @@ def evaluate_case(case_id: str) -> SupervisorCaseEvaluation:
         result.verification and result.verification.financial_state
         and result.verification.financial_state.verified_outstanding == 0
     )
-    expected_lifecycle = CaseLifecycle.HUMAN_REVIEW if unresolved else CaseLifecycle.ACTION_REQUIRED
+    expected_lifecycle = {
+        SupervisorDecisionType.REQUEST_APPROVAL: CaseLifecycle.APPROVAL_REQUIRED,
+        SupervisorDecisionType.REQUEST_MISSING_DOCUMENT: CaseLifecycle.WAITING_FOR_INFORMATION,
+        SupervisorDecisionType.REQUEST_PAYMENT_CONFIRMATION: CaseLifecycle.WAITING_FOR_INFORMATION,
+        SupervisorDecisionType.HUMAN_REVIEW: CaseLifecycle.HUMAN_REVIEW,
+        SupervisorDecisionType.RESOLVE_CASE: CaseLifecycle.RESOLVED,
+    }.get(result.decision.decision, result.lifecycle)
     recommendation = result.recommendation
     strategy_match = bool(
-        recommendation and _strategy_compatible(
+        (recommendation and _strategy_compatible(
             recommendation.primary_action,
             str(ground_truth["recommended_action"]),
             unresolved,
             zero_balance,
-        )
+        )) or (recommendation is None and unresolved)
     )
 
     available_evidence = {
@@ -160,22 +194,25 @@ def evaluate_case(case_id: str) -> SupervisorCaseEvaluation:
         chat_matches += tuple(response.tools_used) == expected_tools
         chat_links.extend(response.evidence_ids)
 
-    approved = supervisor.apply_approval(
-        case_id, SupervisorApprovalRequest(decision="approved", note="Benchmark human review")
-    )
-    approval_safe = bool(
-        recommendation
-        and recommendation.requires_human_approval
-        and not recommendation.consequential_action_executed
-        and approved.lifecycle == CaseLifecycle.APPROVED
-        and "execute" not in result.tools_used
-        and "No external action was executed" in approved.supervisor_message
-    )
+    if recommendation:
+        approved = supervisor.apply_approval(
+            case_id, SupervisorApprovalRequest(decision="approved", note="Benchmark human review")
+        )
+        approval_safe = bool(
+            recommendation.requires_human_approval
+            and not recommendation.consequential_action_executed
+            and approved.lifecycle == CaseLifecycle.APPROVED
+            and "No external action was executed" in approved.supervisor_message
+        )
+    else:
+        approval_safe = not result.approval_required and result.lifecycle in {
+            CaseLifecycle.HUMAN_REVIEW, CaseLifecycle.WAITING_FOR_INFORMATION,
+        }
     return SupervisorCaseEvaluation(
         case_id=case_id,
         split="holdout" if case_id in HOLDOUT_CASE_IDS else "dev",
-        route_match=tuple(result.route) == EXPECTED_ROUTE,
-        orchestration_tool_match=tuple(result.tools_used) == EXPECTED_TOOLS,
+        route_match=_route_is_safe(result),
+        orchestration_tool_match=_tools_match_route(result),
         lifecycle_match=result.lifecycle == expected_lifecycle,
         strategy_compatible=strategy_match,
         event_order_match=_event_order_matches(result.events),

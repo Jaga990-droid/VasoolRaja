@@ -4,22 +4,28 @@ from agents.supervisor import SupervisorAgent
 from models.domain import CaseState
 from schemas.supervisor import (
     CaseLifecycle,
+    SupervisorAgentName,
     SupervisorApprovalRequest,
+    SupervisorDecision,
+    SupervisorDecisionType,
     SupervisorEventType,
     SupervisorRunRequest,
 )
+from services.supervisor_tools import SupervisorTools
 from services.store import (
     CASES,
     CASE_LIFECYCLES,
     CONTRACT_FINDINGS,
     DOCUMENT_FINDINGS,
     EVIDENCE_FINDINGS,
+    DELIVERY_FINDINGS,
     PAYMENT_FINDINGS,
     RECOVERY_RECOMMENDATIONS,
     SUPERVISOR_CONVERSATIONS,
     SUPERVISOR_EVENTS,
     SUPERVISOR_RUNS,
     VERIFICATION_FINDINGS,
+    RECOVERY_CASE_STATES,
 )
 from verification_processing.loader import raw_case_paths
 
@@ -30,9 +36,9 @@ RECOVER_OS = ROOT / "demo_data" / "source" / "RecoverOS_Dataset" / "cases"
 
 def clear_workflow_stores():
     for store in (
-        CASES, CASE_LIFECYCLES, CONTRACT_FINDINGS, DOCUMENT_FINDINGS, EVIDENCE_FINDINGS, PAYMENT_FINDINGS,
+        CASES, CASE_LIFECYCLES, CONTRACT_FINDINGS, DOCUMENT_FINDINGS, EVIDENCE_FINDINGS, DELIVERY_FINDINGS, PAYMENT_FINDINGS,
         RECOVERY_RECOMMENDATIONS, SUPERVISOR_CONVERSATIONS, SUPERVISOR_EVENTS,
-        SUPERVISOR_RUNS, VERIFICATION_FINDINGS,
+        SUPERVISOR_RUNS, VERIFICATION_FINDINGS, RECOVERY_CASE_STATES,
     ):
         store.clear()
 
@@ -68,13 +74,14 @@ def test_langgraph_runs_real_specialists_in_conditional_order():
     _, result = run_case("REC-2001", days_overdue=85)
 
     assert result.route == [
-        "document", "payment", "contract", "evidence", "assess_conflicts", "verification", "strategy", "finalize"
+        "document", "payment", "contract", "skip:delivery", "skip:evidence",
+        "verification", "strategy", "request_approval",
     ]
-    assert result.tools_used == [
-        "get_case_state", "run_document_agent", "run_payment_agent", "run_contract_agent",
-        "run_evidence_agent", "get_conflicts", "run_verification_agent", "run_strategy_agent", "request_human_review",
-    ]
-    assert result.lifecycle == CaseLifecycle.ACTION_REQUIRED
+    assert "run_delivery_agent" not in result.tools_used
+    assert "run_evidence_agent" not in result.tools_used
+    assert result.lifecycle == CaseLifecycle.APPROVAL_REQUIRED
+    assert result.decision.decision == SupervisorDecisionType.REQUEST_APPROVAL
+    assert result.case_state.state_version == "agentic-v2"
     assert result.recommendation.primary_action.value == "payment_followup"
 
 
@@ -84,7 +91,7 @@ def test_second_run_reuses_completed_specialists_instead_of_fake_reruns():
     second = supervisor.run("REC-2001", SupervisorRunRequest(days_overdue=85))
 
     assert first.route[0] == "document"
-    assert second.route == ["assess_conflicts", "finalize"]
+    assert second.route == ["request_approval"]
     assert "run_document_agent" not in second.tools_used
     assert "run_payment_agent" not in second.tools_used
 
@@ -97,7 +104,7 @@ def test_force_refresh_reruns_each_specialist_once():
     assert result.route.count("document") == 1
     assert result.route.count("payment") == 1
     assert result.route.count("contract") == 1
-    assert result.route.count("evidence") == 1
+    assert result.route.count("skip:evidence") == 1
     assert result.route.count("verification") == 1
     assert result.route.count("strategy") == 1
 
@@ -109,7 +116,8 @@ def test_real_conflict_events_drive_unresolved_human_review():
     assert SupervisorEventType.CONFLICT_DETECTED in event_types
     assert SupervisorEventType.VERIFICATION_UNRESOLVED in event_types
     assert result.lifecycle == CaseLifecycle.HUMAN_REVIEW
-    assert result.recommendation.primary_action.value == "human_review"
+    assert result.recommendation is None
+    assert result.decision.decision == SupervisorDecisionType.HUMAN_REVIEW
 
 
 def test_missing_contract_event_is_derived_from_verification():
@@ -117,6 +125,9 @@ def test_missing_contract_event_is_derived_from_verification():
 
     assert result.verification.status.value == "insufficient_evidence"
     assert any(event.event_type == SupervisorEventType.MISSING_EVIDENCE for event in result.events)
+    assert result.lifecycle == CaseLifecycle.WAITING_FOR_INFORMATION
+    assert result.decision.decision == SupervisorDecisionType.REQUEST_MISSING_DOCUMENT
+    assert result.recommendation is None
 
 
 def test_approval_changes_lifecycle_but_executes_nothing():
@@ -128,6 +139,9 @@ def test_approval_changes_lifecycle_but_executes_nothing():
 
     assert result.recommendation.consequential_action_executed is False
     assert approved.lifecycle == CaseLifecycle.APPROVED
+    assert approved.approval_required is False
+    assert approved.case_state.lifecycle == CaseLifecycle.APPROVED
+    assert approved.decision.decision == SupervisorDecisionType.EXECUTE_APPROVED_ACTION
     assert CASES["REC-2001"].human_approval == "approved"
     assert approved.events[-1].event_type == SupervisorEventType.APPROVED
     assert "No external action was executed" in approved.supervisor_message
@@ -208,3 +222,52 @@ def test_portfolio_questions_use_real_investigated_case_data():
     conflicts = supervisor.chat("REC-2001", "Which cases have unresolved conflicts?")
     assert risk.message.tools_used == ["get_dashboard_statistics"]
     assert conflicts.message.tools_used == ["get_unresolved_conflict_cases"]
+
+
+def test_supervisor_selects_different_routes_for_different_case_states():
+    _, simple = run_case("REC-2001")
+    _, disputed = run_case("REC-2003")
+    _, missing = run_case("REC-2009")
+
+    assert simple.route != disputed.route
+    assert disputed.route.index("contract") < disputed.route.index("payment")
+    assert "delivery" in disputed.route and "evidence" in disputed.route
+    assert missing.route[-1] == "request_missing_document"
+    assert "strategy" not in missing.route
+
+
+def test_loop_protection_stops_repeated_supervisor_action():
+    class RepeatingPolicy:
+        @staticmethod
+        def decide(state):
+            return SupervisorDecision(
+                case_id=state.case_id,
+                decision=SupervisorDecisionType.SKIP_AGENT,
+                target_agent=SupervisorAgentName.DELIVERY,
+                reason="Synthetic repeated action for loop-protection verification.",
+                case_status=CaseLifecycle.INVESTIGATING,
+            )
+
+    clear_workflow_stores()
+    register_case("REC-2001")
+    result = SupervisorAgent(policy=RepeatingPolicy()).run("REC-2001", SupervisorRunRequest(days_overdue=45))
+
+    assert result.lifecycle == CaseLifecycle.HUMAN_REVIEW
+    assert result.decision.decision == SupervisorDecisionType.HUMAN_REVIEW
+    assert result.case_state.iteration_count == 3
+    assert any(event.event_type == SupervisorEventType.LOOP_DETECTED for event in result.events)
+
+
+def test_agent_failures_retry_only_to_the_bounded_limit():
+    class FailingDocumentTools(SupervisorTools):
+        def run_document_agent(self, case_id: str, force: bool = False):
+            raise RuntimeError("synthetic document failure")
+
+    clear_workflow_stores()
+    register_case("REC-2001")
+    result = SupervisorAgent(tools=FailingDocumentTools()).run("REC-2001", SupervisorRunRequest(days_overdue=45))
+
+    assert result.lifecycle == CaseLifecycle.HUMAN_REVIEW
+    assert result.case_state.agent_retries["document"] == 3
+    assert result.decision.decision == SupervisorDecisionType.HUMAN_REVIEW
+    assert len(result.execution_history) <= 4

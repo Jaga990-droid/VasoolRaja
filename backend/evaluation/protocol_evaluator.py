@@ -13,7 +13,7 @@ from evaluation.image_helpers import load_test_font
 from agents.contract_intelligence import ContractIntelligenceAgent
 from agents.document_intelligence import DocumentIntelligenceAgent
 from agents.supervisor import SupervisorAgent
-from evaluation.supervisor_evaluator import EXPECTED_ROUTE, _clear_stores, _register_case
+from evaluation.supervisor_evaluator import _clear_stores, _register_case, _route_is_safe
 from financial_engine.calculations import calculate_verified_recovery_balance
 from schemas.contract_intelligence import ContractRuleCategory, ContractRuleStatus
 from schemas.payment_reconciliation import PaymentDecision
@@ -64,13 +64,13 @@ def _run_case(case_id: str, **context):
 
 
 def _normal_handoffs() -> tuple[tuple[ProtocolCheck, ...], int, float]:
-    supervisor, result = _run_case("REC-2001", days_overdue=85)
-    documents = [item for item in DOCUMENT_FINDINGS.values() if item.case_id == "REC-2001"]
-    payment = PAYMENT_FINDINGS["REC-2001"]
-    contract = CONTRACT_FINDINGS["REC-2001"]
-    evidence = EVIDENCE_FINDINGS["REC-2001"]
-    verification = VERIFICATION_FINDINGS["REC-2001"]
-    strategy = RECOVERY_RECOMMENDATIONS["REC-2001"]
+    supervisor, result = _run_case("REC-2003", days_overdue=85)
+    documents = [item for item in DOCUMENT_FINDINGS.values() if item.case_id == "REC-2003"]
+    payment = PAYMENT_FINDINGS["REC-2003"]
+    contract = CONTRACT_FINDINGS["REC-2003"]
+    evidence = EVIDENCE_FINDINGS["REC-2003"]
+    verification = VERIFICATION_FINDINGS["REC-2003"]
+    strategy = RECOVERY_RECOMMENDATIONS["REC-2003"]
     financial = verification.financial_state
     recalculated = calculate_verified_recovery_balance(
         financial.invoice_principal,
@@ -78,19 +78,19 @@ def _normal_handoffs() -> tuple[tuple[ProtocolCheck, ...], int, float]:
         financial.approved_credits,
         financial.verified_contractual_deductions,
     )
-    chat = supervisor.chat("REC-2001", "What should we do?").message
+    chat = supervisor.chat("REC-2003", "What should we do?").message
     approved = supervisor.apply_approval(
-        "REC-2001", SupervisorApprovalRequest(decision="approved", note="Final protocol review")
+        "REC-2003", SupervisorApprovalRequest(decision="approved", note="Final protocol review")
     )
     checks = (
         ProtocolCheck(
             "DOCUMENT -> PAYMENT",
-            bool(documents and payment.case_id == "REC-2001" and payment.evidence),
+            bool(documents and payment.case_id == "REC-2003" and payment.evidence),
             f"{len(documents)} document findings produced an evidence-backed Payment finding.",
         ),
         ProtocolCheck(
             "DOCUMENT -> CONTRACT",
-            bool(documents and contract.case_id == "REC-2001" and contract.evidence),
+            bool(documents and contract.case_id == "REC-2003" and contract.evidence),
             f"Contract produced {len(contract.rules)} typed rules and {len(contract.evidence)} citations.",
         ),
         ProtocolCheck(
@@ -100,7 +100,7 @@ def _normal_handoffs() -> tuple[tuple[ProtocolCheck, ...], int, float]:
         ),
         ProtocolCheck(
             "EVIDENCE -> VERIFICATION",
-            bool(payment and contract and verification.case_id == "REC-2001" and any(check.subject == "evidence_relationship_integrity" for check in verification.checks)),
+            bool(payment and contract and verification.case_id == "REC-2003" and any(check.subject == "evidence_relationship_integrity" for check in verification.checks)),
             f"Verification independently produced {len(verification.checks)} checks.",
         ),
         ProtocolCheck(
@@ -115,7 +115,7 @@ def _normal_handoffs() -> tuple[tuple[ProtocolCheck, ...], int, float]:
         ),
         ProtocolCheck(
             "ALL SPECIALISTS -> SUPERVISOR",
-            tuple(result.route) == EXPECTED_ROUTE and len(result.tools_used) == 9,
+            _route_is_safe(result) and "delivery" in result.route and "evidence" in result.route,
             f"LangGraph completed route: {' -> '.join(result.route)}.",
         ),
         ProtocolCheck(
@@ -143,7 +143,7 @@ def _workflow_scenarios() -> list[ProtocolScenario]:
     _, normal = _run_case("REC-2001")
     scenarios.append(ProtocolScenario(
         "normal case", "REC-2001",
-        normal.verification.status == VerificationStatus.VERIFIED and normal.lifecycle == CaseLifecycle.ACTION_REQUIRED,
+        normal.verification.status == VerificationStatus.VERIFIED and normal.lifecycle == CaseLifecycle.APPROVAL_REQUIRED,
         f"Verification={normal.verification.status.value}; lifecycle={normal.lifecycle.value}.",
     ))
 
@@ -153,8 +153,8 @@ def _workflow_scenarios() -> list[ProtocolScenario]:
         "missing evidence case", "REC-2009",
         missing.verification.status == VerificationStatus.INSUFFICIENT_EVIDENCE
         and SupervisorEventType.MISSING_EVIDENCE in missing_events
-        and missing.lifecycle == CaseLifecycle.HUMAN_REVIEW,
-        "Missing contract evidence remained explicit and routed to human review.",
+        and missing.lifecycle == CaseLifecycle.WAITING_FOR_INFORMATION,
+        "Missing contract evidence remained explicit and triggered an information request.",
     ))
 
     _, conflict = _run_case("REC-2010")
@@ -179,8 +179,9 @@ def _workflow_scenarios() -> list[ProtocolScenario]:
     scenarios.append(ProtocolScenario(
         "unresolved verification case", "REC-2007 holdout",
         unresolved.verification.human_review_required
-        and unresolved.recommendation.primary_action.value == "human_review",
-        "Unresolved holdout evidence forced a human-review strategy.",
+        and unresolved.recommendation is None
+        and unresolved.lifecycle == CaseLifecycle.HUMAN_REVIEW,
+        "Unresolved holdout evidence stopped before strategy and forced human review.",
     ))
     return scenarios
 

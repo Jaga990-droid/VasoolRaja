@@ -29,6 +29,7 @@ from schemas.supervisor import (
     SupervisorChatRequest,
     SupervisorChatResponse,
     SupervisorEvent,
+    RecoveryCaseState,
     SupervisorRunRequest,
     SupervisorRunResult,
 )
@@ -41,17 +42,19 @@ from services.store import (
     CONTRACT_FINDINGS,
     DOCUMENT_FINDINGS,
     EVIDENCE_FINDINGS,
+    DELIVERY_FINDINGS,
     PAYMENT_FINDINGS,
     RECOVERY_RECOMMENDATIONS,
     SUPERVISOR_CONVERSATIONS,
     SUPERVISOR_EVENTS,
     SUPERVISOR_RUNS,
     VERIFICATION_FINDINGS,
+    RECOVERY_CASE_STATES,
 )
 from verification_processing.loader import source_snapshots
 from services.supervisor_tools import SupervisorToolError
 from services.structured_outputs import (
-    contract_result, document_result, evidence_result, payment_result, recovery_result,
+    contract_result, delivery_result, document_result, evidence_result, payment_result, recovery_result,
     supervisor_result, verification_result,
 )
 from services.analytics import (
@@ -148,9 +151,9 @@ def seed_demo() -> list[CaseState]:
 def _clear_runtime_stores() -> None:
     from services.store import CASE_LIFECYCLES
     for store in (
-        CASES, CASE_LIFECYCLES, CONTRACT_FINDINGS, DOCUMENT_FINDINGS, EVIDENCE_FINDINGS,
+        CASES, CASE_LIFECYCLES, CONTRACT_FINDINGS, DOCUMENT_FINDINGS, EVIDENCE_FINDINGS, DELIVERY_FINDINGS,
         PAYMENT_FINDINGS, RECOVERY_RECOMMENDATIONS, SUPERVISOR_CONVERSATIONS,
-        SUPERVISOR_EVENTS, SUPERVISOR_RUNS, VERIFICATION_FINDINGS,
+        SUPERVISOR_EVENTS, SUPERVISOR_RUNS, VERIFICATION_FINDINGS, RECOVERY_CASE_STATES,
     ):
         store.clear()
 
@@ -413,6 +416,8 @@ def structured_agent_result(case_id: str, agent_name: AgentName) -> StructuredAg
         return payment_result(PAYMENT_FINDINGS[case_id])
     elif agent_name == AgentName.CONTRACT and case_id in CONTRACT_FINDINGS:
         return contract_result(CONTRACT_FINDINGS[case_id])
+    elif agent_name == AgentName.DELIVERY and case_id in DELIVERY_FINDINGS:
+        return delivery_result(DELIVERY_FINDINGS[case_id])
     elif agent_name == AgentName.EVIDENCE and case_id in EVIDENCE_FINDINGS:
         return evidence_result(EVIDENCE_FINDINGS[case_id])
     elif agent_name == AgentName.VERIFICATION and case_id in VERIFICATION_FINDINGS:
@@ -422,6 +427,15 @@ def structured_agent_result(case_id: str, agent_name: AgentName) -> StructuredAg
     elif agent_name == AgentName.SUPERVISOR and case_id in SUPERVISOR_RUNS:
         return supervisor_result(SUPERVISOR_RUNS[case_id])
     raise HTTPException(404, f"Case has no {agent_name.value} result")
+
+
+@app.get("/api/v1/cases/{case_id}/supervisor/state", response_model=RecoveryCaseState)
+def supervisor_case_state(case_id: str) -> RecoveryCaseState:
+    """Return the canonical auditable orchestration state for a case."""
+    get_case(case_id)
+    if case_id not in RECOVERY_CASE_STATES:
+        raise HTTPException(404, "Case has not been investigated by the Supervisor")
+    return RECOVERY_CASE_STATES[case_id]
 
 
 @app.post("/api/v1/cases/{case_id}/verify", response_model=VerificationFinding)
@@ -504,7 +518,9 @@ def recovery_strategy(case_id: str) -> RecoveryRecommendation:
 
 @app.post("/api/v1/cases/{case_id}/investigate", response_model=SupervisorRunResult)
 def run(case_id: str, data: SupervisorRunRequest | None = None) -> SupervisorRunResult:
-    get_case(case_id)
+    state = get_case(case_id)
+    if not state.documents:
+        raise HTTPException(409, "Case has no source documents to investigate")
     try:
         return supervisor_agent.run(case_id, data or SupervisorRunRequest(days_overdue=0))
     except (SupervisorToolError, ValueError) as exc:
